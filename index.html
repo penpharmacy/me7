@@ -11902,4 +11902,178 @@ function togglePasswordVisibility(inputId, btnEl) {
 })();
 </script>
 <iframe id="hidden-print-frame" style="position: fixed; right: 0px; bottom: 0px; width: 0px; height: 0px; border: 0px;"></iframe>
+    <!-- ส่วนที่ 5: เฉพาะ Admin แชร์ลิงก์จากคลังข้อมูล + เปิด/ปิดว่าต้อง Login ก่อนดูหรือไม่ (ค่าเริ่มต้น = ไม่ต้อง Login เหมือนเดิม) -->
+<script>
+(function () {
+    'use strict';
+    const $ = (id) => document.getElementById(id);
+    const CFG_PREFIX = '__sharecfg_';
+    let shareCfgCache = null;      // { reportId: true/false }
+    let pendingSharedId = null;    // รายงานที่รอให้ Login ก่อนเปิดดู
+
+    const isAdmin = () => !!(currentLoggedInUser && currentLoggedInUser.role === 'admin');
+    const isLoggedIn = () => {
+        if (currentLoggedInUser) return true;
+        try {
+            const s = JSON.parse(sessionStorage.getItem('me_active_session_user') || 'null');
+            return !!(s && s.username);
+        } catch (e) { return false; }
+    };
+
+    /* ---------- อ่าน/เขียนการตั้งค่าบน Supabase ---------- */
+    async function fetchAllShareCfg() {
+        const cfg = getSupabaseConfig();
+        const map = {};
+        if (!cfg.isReady) return map;
+        try {
+            const res = await fetch(`${cfg.url}/rest/v1/me_app_users?role=eq.share_config&select=permissions`, { headers: sbAuthHeaders(cfg) });
+            if (res.ok) {
+                (await res.json()).forEach(r => {
+                    const p = r.permissions || {};
+                    if (p.report_id) map[p.report_id] = !!p.require_login;
+                });
+            }
+        } catch (e) {}
+        return map;
+    }
+
+    async function getRequireLogin(reportId) {
+        const cfg = getSupabaseConfig();
+        if (!cfg.isReady) return false;
+        try {
+            const res = await fetch(`${cfg.url}/rest/v1/me_app_users?username=eq.${encodeURIComponent(CFG_PREFIX + reportId)}&select=permissions`, { headers: sbAuthHeaders(cfg) });
+            if (!res.ok) return false;
+            const rows = await res.json();
+            return !!(rows[0] && rows[0].permissions && rows[0].permissions.require_login);
+        } catch (e) { return false; }   // ถ้าตรวจสอบไม่ได้ ให้ดูได้ตามปกติเหมือนเดิม
+    }
+
+    async function saveRequireLogin(reportId, value) {
+        const cfg = getSupabaseConfig();
+        if (!cfg.isReady) return false;
+        try {
+            const res = await fetch(`${cfg.url}/rest/v1/me_app_users`, {
+                method: 'POST',
+                headers: sbAuthHeaders(cfg, { 'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates,return=minimal' }),
+                body: JSON.stringify({
+                    username: CFG_PREFIX + reportId,
+                    password: 'cfg',
+                    full_name: 'Share link setting',
+                    role: 'share_config',
+                    permissions: { report_id: reportId, require_login: !!value, updated_by: currentLoggedInUser?.username || '', updated_at: new Date().toISOString() }
+                })
+            });
+            return res.ok;
+        } catch (e) { return false; }
+    }
+
+    /* ---------- ไม่ให้แถวตั้งค่าไปปนในรายชื่อผู้ใช้ ---------- */
+    const prevFetchUsers = window.syncFetchAllUsers;
+    window.syncFetchAllUsers = async function () {
+        const list = await prevFetchUsers.apply(this, arguments);
+        const clean = (list || []).filter(u => u && !String(u.username).startsWith(CFG_PREFIX) && u.role !== 'share_config');
+        usersDirectoryCache = clean;
+        saveLocalUsersStore(clean);
+        return clean;
+    };
+
+    /* ---------- หน้าคลังข้อมูล: ปุ่มคัดลอกลิงก์เฉพาะ Admin + สวิตช์ต้อง Login ---------- */
+    function enhanceArchiveCards() {
+        const box = $('sb-archive-list-container');
+        if (!box) return;
+        box.querySelectorAll('button[onclick^="copySpecificReportUrl"]').forEach(btn => {
+            if (btn.dataset.shareEnhanced) return;
+            btn.dataset.shareEnhanced = '1';
+            const m = (btn.getAttribute('onclick') || '').match(/'([^']+)'/);
+            const id = m && m[1];
+            if (!isAdmin() || !id) { btn.remove(); return; }
+
+            const label = document.createElement('label');
+            label.className = 'inline-flex items-center gap-1.5 px-2.5 py-2 text-[11px] font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-xl cursor-pointer select-none';
+            label.title = 'เปิด = ผู้ที่เปิดลิงก์ต้อง Login ก่อนจึงจะดูได้ / ปิด = ดูได้เลยโดยไม่ต้อง Login';
+            label.innerHTML = `<input type="checkbox" class="rounded text-amber-600"><span>🔒 ต้อง Login ก่อนดู</span>`;
+            const chk = label.querySelector('input');
+            chk.checked = !!(shareCfgCache && shareCfgCache[id]);
+            chk.addEventListener('change', async () => {
+                const want = chk.checked;
+                chk.disabled = true;
+                const ok = await saveRequireLogin(id, want);
+                chk.disabled = false;
+                if (!ok) { chk.checked = !want; showToast('บันทึกการตั้งค่าไม่สำเร็จ ตรวจสอบการเชื่อมต่อ Supabase'); return; }
+                if (!shareCfgCache) shareCfgCache = {};
+                shareCfgCache[id] = want;
+                showToast(want ? 'ตั้งค่าแล้ว: ผู้เปิดลิงก์ต้อง Login ก่อนดูรายงานนี้' : 'ตั้งค่าแล้ว: เปิดดูได้โดยไม่ต้อง Login');
+                if (typeof window.logActivity === 'function') {
+                    window.logActivity('ADMIN_USER_UPDATE', `ตั้งค่าลิงก์รายงาน ${id}: ${want ? 'ต้อง Login ก่อนดู' : 'ดูได้โดยไม่ต้อง Login'}`);
+                }
+            });
+            btn.parentElement.insertBefore(label, btn);
+        });
+    }
+
+    const prevRenderArchive = window.renderSupabaseArchiveList;
+    window.renderSupabaseArchiveList = function () {
+        const r = prevRenderArchive.apply(this, arguments);
+        if (isAdmin() && shareCfgCache === null) {
+            fetchAllShareCfg().then(m => { shareCfgCache = m; enhanceArchiveCards(); });
+        } else {
+            enhanceArchiveCards();
+        }
+        return r;
+    };
+    const prevFetchArchive = window.fetchSupabaseArchiveList;
+    window.fetchSupabaseArchiveList = function () {
+        shareCfgCache = null;   // โหลดค่าล่าสุดทุกครั้งที่รีเฟรชรายการ
+        return prevFetchArchive.apply(this, arguments);
+    };
+
+    // กันกรณีเรียกฟังก์ชันคัดลอกลิงก์ตรงๆ โดยไม่ใช่ Admin
+    const prevCopyLink = window.copySpecificReportUrl;
+    window.copySpecificReportUrl = function () {
+        if (!isAdmin()) { showToast('เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่แชร์ลิงก์ได้'); return; }
+        return prevCopyLink.apply(this, arguments);
+    };
+
+    /* ---------- เปิดลิงก์ ?view=...: ถ้า Admin ตั้งให้ต้อง Login ให้ขึ้นหน้า Login ก่อน ---------- */
+    const origLoadShared = window.loadSharedReportFromSupabase;
+    window.loadSharedReportFromSupabase = async function (reportId) {
+        const args = arguments;
+        if (await getRequireLogin(reportId) && !isLoggedIn()) {
+            pendingSharedId = reportId;
+            const root = document.documentElement;
+            root.classList.remove('viewer-mode', 'viewer-loading');   // ให้หน้า Login แสดงได้
+            showAuthGateScreen();
+            let note = $('share-login-notice');
+            if (!note) {
+                note = document.createElement('div');
+                note.id = 'share-login-notice';
+                note.className = 'mx-6 mt-4 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 font-semibold text-xs';
+                note.textContent = '🔒 รายงานนี้ผู้ดูแลระบบกำหนดให้เข้าสู่ระบบก่อนจึงจะเปิดดูได้ กรุณา Login หรือสมัครสมาชิก';
+                const form = $('auth-login-form');
+                form.parentElement.insertBefore(note, form);
+            }
+            note.classList.remove('hidden');
+            showToast('รายงานนี้ต้องเข้าสู่ระบบก่อนเปิดดู');
+            return;
+        }
+        return origLoadShared.apply(this, args);
+    };
+
+    // เมื่อ Login สำเร็จ (หน้า Login ถูกปิด) ให้เปิดรายงานที่ค้างไว้ต่อทันที
+    const prevHideGate = window.hideAuthGateScreen;
+    window.hideAuthGateScreen = function () {
+        const r = prevHideGate.apply(this, arguments);
+        if (pendingSharedId && isLoggedIn()) {
+            const id = pendingSharedId;
+            pendingSharedId = null;
+            $('share-login-notice')?.classList.add('hidden');
+            setTimeout(() => {
+                document.documentElement.classList.add('viewer-mode', 'viewer-loading');
+                origLoadShared(id);
+            }, 50);
+        }
+        return r;
+    };
+})();
+</script>
 </body></html>
